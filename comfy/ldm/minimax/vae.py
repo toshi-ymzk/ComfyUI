@@ -101,7 +101,9 @@ class CausalConv3d(ops.Conv3d):
                 if any(spatial_pad):
                     x = F.pad(x, (*spatial_pad, 0, 0), mode="reflect")
                 if front:
-                    x = F.pad(x, (0, 0, 0, 0, front, 0), mode="constant")
+                    # Avoid temporal constant padding corruption on MPS (pytorch/pytorch#194922).
+                    zeros = x.new_zeros(*x.shape[:2], front, *x.shape[3:])
+                    x = torch.cat([zeros, x], dim=2)
 
         if x.shape[2] == 1 and pad_t:
             # single frame: the causal front padding is all zeros truncate the temporal taps instead of convolving zero frames
