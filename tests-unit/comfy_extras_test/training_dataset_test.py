@@ -34,3 +34,20 @@ def test_training_uses_model_latents_once(mode):
     assert model.inner_model.process_latent_in.call_count == (mode != "standard")
     torch.testing.assert_close(noise.generate_noise.call_args.args[0]["samples"], expected)
     torch.testing.assert_close(sampler.fwd_bwd.call_args.args[3], expected)
+
+
+@pytest.mark.parametrize("resolution", [None, [0], [96]])
+def test_resize_before_encoding_preserves_pairs(resolution):
+    vae, clip = Mock(), Mock()
+    vae.spacial_compression_encode.return_value = 8
+    vae.encode.side_effect = lambda pixels: pixels
+    clip.tokenize.side_effect = clip.encode_from_tokens_scheduled.side_effect = lambda text: text
+    images = [torch.ones(1, 160, 96, 4), torch.zeros(1, 96, 160, 3), torch.ones(1, 48, 64, 3)]
+    captions = ["portrait", "landscape", "small"]
+    latents, texts = MakeTrainingDataset.execute(images, [vae], [clip], captions, resolution).result
+    assert texts == captions
+    sizes = [(112, 80), (80, 112), (48, 64)] if resolution == [96] else [(160, 96), (96, 160), (48, 64)]
+    for latent, (h, w), image in zip(latents, sizes, images):
+        pixels = latent["samples"]
+        assert pixels.shape == (1, h, w, 3)
+        torch.testing.assert_close(pixels, image[:, :1, :1, :3].expand_as(pixels))

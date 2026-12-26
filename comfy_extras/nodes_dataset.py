@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import json
 
@@ -8,6 +9,7 @@ import torch
 from PIL import Image
 from typing_extensions import override
 
+import comfy.utils
 import folder_paths
 import node_helpers
 from comfy_api.latest import ComfyExtension, io, Input, InputImpl, Types
@@ -1851,6 +1853,25 @@ class ResolutionBucket(io.ComfyNode):
         return io.NodeOutput(output_latents, output_conditions)
 
 
+def _resize_training_image(image, resolution, multiple):
+    height, width = image.shape[1:3]
+    max_pixels = max(resolution, multiple) ** 2
+    target = min(width * height, max_pixels)
+    scale = math.sqrt(target / (width * height)) / multiple
+
+    # Round each edge up or down, keeping the closest area within the pixel budget.
+    def candidates(edge):
+        units = min(max(1, edge * scale), max_pixels // (multiple * multiple))
+        return math.floor(units) * multiple, math.ceil(units) * multiple
+
+    sizes = [(w, h) for w in candidates(width) for h in candidates(height) if w * h <= max_pixels]
+    new_width, new_height = min(sizes, key=lambda size: abs(size[0] * size[1] - target))
+    if (new_width, new_height) == (width, height):
+        return image
+    resized = comfy.utils.common_upscale(image.movedim(-1, 1), new_width, new_height, "bicubic", "center")
+    return resized.movedim(1, -1)
+
+
 class MakeTrainingDataset(io.ComfyNode):
     """Encode images with VAE and texts with CLIP to create a training dataset."""
     @classmethod
@@ -1877,6 +1898,10 @@ class MakeTrainingDataset(io.ComfyNode):
                     tooltip="List of text captions. Can be length n (matching images), 1 (repeated for all), or omitted (uses empty string).",
                     force_input=True
                 ),
+                io.Int.Input(
+                    "resolution", optional=True, default=0, min=0, max=16384, step=16,
+                    tooltip="0 keeps the input size. Otherwise, fit each image to a resolution × resolution pixel budget before VAE encoding. Align dimensions to twice the VAE compression factor and center crop to preserve proportions.",
+                ),
             ],
             outputs=[
                 io.Latent.Output(
@@ -1893,10 +1918,11 @@ class MakeTrainingDataset(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, images, vae, clip, texts=None):
+    def execute(cls, images, vae, clip, texts=None, resolution=None):
         # Extract scalars (vae and clip are single values wrapped in lists)
         vae = vae[0]
         clip = clip[0]
+        resolution = resolution[0] if resolution else 0
 
         # Handle text list
         num_images = len(images)
@@ -1919,7 +1945,10 @@ class MakeTrainingDataset(io.ComfyNode):
         latents_list = []  # list[{"samples": tensor}]
         for img_tensor in images:
             # img_tensor is [1, H, W, 3]
-            latent_tensor = vae.encode(img_tensor[:, :, :, :3])
+            pixels = img_tensor[:, :, :, :3]
+            if resolution:
+                pixels = _resize_training_image(pixels, resolution, 2 * vae.spacial_compression_encode())
+            latent_tensor = vae.encode(pixels)
             latents_list.append({"samples": latent_tensor})
 
         # Encode texts with CLIP
