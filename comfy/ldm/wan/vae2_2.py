@@ -256,8 +256,14 @@ class AvgDown3D(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         pad_t = (self.factor_t - x.shape[2] % self.factor_t) % self.factor_t
-        pad = (0, 0, 0, 0, pad_t, 0)
-        x = F.pad(x, pad)
+        if pad_t > 0:
+            if x.device.type == "mps":
+                # constant-mode F.pad along only the temporal dim of a large 5D tensor returns garbage on MPS
+                # (torch 2.14): about half the values are wrong, which silently corrupts every single-image
+                # encode (Qwen Image 2.1 references, Wan 2.2 i2v). cat with a zero block is exact.
+                x = torch.cat([x.new_zeros(x.shape[0], x.shape[1], pad_t, x.shape[3], x.shape[4]), x], dim=2)
+            else:
+                x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
         B, C, T, H, W = x.shape
         x = x.view(
             B,
