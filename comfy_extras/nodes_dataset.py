@@ -214,6 +214,8 @@ class LoadImageDataSetFromFolderNode(io.ComfyNode):
 class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
     @classmethod
     def define_schema(cls):
+        folders = folder_paths.get_input_subfolders()
+        output_folders = folder_paths.get_subfolders(folder_paths.get_output_directory())
         return io.Schema(
             node_id="LoadImageTextDataSetFromFolder",
             search_aliases=["load folder", "load from folder", "load dataset", "load images", "import dataset"],
@@ -224,9 +226,13 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
             inputs=[
                 io.Combo.Input(
                     "folder",
-                    options=folder_paths.get_input_subfolders(),
-                    tooltip="The folder to load images and text captions from.",
-                )
+                    options=list(dict.fromkeys(folders + output_folders)),
+                    tooltip="Relative folder from either directory. Select the matching source below.",
+                ),
+                io.Combo.Input(
+                    "source", options=["input", "output"], default="input", optional=True,
+                    tooltip="Output reads only the selected folder. Input also supports Kohya subfolders.",
+                ),
             ],
             outputs=[
                 io.Image.Output(
@@ -243,22 +249,25 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, folder):
-        logging.info(f"Loading images from folder: {folder}")
-
-        sub_input_dir = secure_subfolder_path(folder_paths.get_input_directory(), folder)
-        valid_extensions = [".png", ".jpg", ".jpeg", ".webp"]
-
+    def _files(cls, folder, source):
+        if source not in ("input", "output"):
+            raise ValueError("Dataset source must be input or output.")
+        if os.path.isabs(folder) or any(part in ("", ".", "..") for part in folder.replace("\\", "/").split("/")):
+            raise ValueError("Select a relative dataset subfolder.")
+        base_dir = folder_paths.get_directory_by_type(source)
+        sub_input_dir = secure_subfolder_path(base_dir, folder)
+        valid_extensions = (".png", ".jpg", ".jpeg", ".webp")
         image_files = []
         # Sort explicitly: os.listdir() order is filesystem-dependent (e.g.
         # APFS returns filename-hash order), which silently scrambles frame
         # sequences.
         for item in sorted(os.listdir(sub_input_dir)):
             path = os.path.join(sub_input_dir, item)
-            if any(item.lower().endswith(ext) for ext in valid_extensions):
+            if item.lower().endswith(valid_extensions):
                 image_files.append(path)
-            elif os.path.isdir(path):
+            elif source == "input" and os.path.isdir(path):
                 # Support kohya-ss/sd-scripts folder structure
+                secure_subfolder_path(base_dir, path)
                 repeat = 1
                 if item.split("_")[0].isdigit():
                     repeat = int(item.split("_")[0])
@@ -266,17 +275,32 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
                     sorted(
                         os.path.join(path, f)
                         for f in os.listdir(path)
-                        if any(f.lower().endswith(ext) for ext in valid_extensions)
+                        if f.lower().endswith(valid_extensions)
                     )
                     * repeat
                 )
 
-        caption_file_path = [
-            f.replace(os.path.splitext(f)[1], ".txt") for f in image_files
-        ]
+        caption_files = [os.path.splitext(f)[0] + ".txt" for f in image_files]
+        for path in image_files + caption_files:
+            if not folder_paths.is_within_directory(base_dir, path):
+                raise ValueError(f"Dataset file resolves outside of {source}: {path}")
+        return sub_input_dir, image_files, caption_files
+
+    @classmethod
+    def fingerprint_inputs(cls, folder, source="input"):
+        _, images, captions = cls._files(folder, source)
+        fingerprint = []
+        for path in images + captions:
+            if os.path.isfile(path):
+                stat = os.stat(path)
+                fingerprint.append((path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        return tuple(fingerprint)
+
+    @classmethod
+    def execute(cls, folder, source="input"):
+        sub_input_dir, image_files, caption_files = cls._files(folder, source)
         captions = []
-        for caption_file in caption_file_path:
-            caption_path = os.path.join(sub_input_dir, caption_file)
+        for caption_path in caption_files:
             if os.path.exists(caption_path):
                 with open(caption_path, "r", encoding="utf-8") as f:
                     caption = f.read().strip()

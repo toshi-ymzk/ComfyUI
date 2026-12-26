@@ -54,3 +54,53 @@ def test_class_attributes_are_forwarded_to_schema(node_cls):
 def test_node_classes_are_discovered():
     """Guard against the parametrization above collapsing to zero cases."""
     assert _node_classes()
+
+
+@pytest.fixture
+def image_text_loader(tmp_path, monkeypatch):
+    for source in ("input", "output"):
+        folder = tmp_path / source / "pairs"
+        folder.mkdir(parents=True)
+        (folder / "a.PNG").touch()
+        (folder / "a.txt").write_text(source, encoding="utf-8")
+        monkeypatch.setattr(nodes_dataset.folder_paths, f"{source}_directory", str(folder.parent))
+    monkeypatch.setattr(nodes_dataset, "load_and_process_images", lambda files, base: files)
+    return nodes_dataset.LoadImageTextDataSetFromFolderNode
+
+
+def test_image_text_source_and_captions(image_text_loader, tmp_path):
+    out = tmp_path / "output" / "pairs"
+    (out / "b.webp").touch()
+    (out / "20261225").mkdir()
+    (out / "20261225" / "other.png").touch()
+    repeated = tmp_path / "input" / "pairs" / "2_test"
+    repeated.mkdir()
+    (repeated / "sample.jpg").touch()
+    assert image_text_loader.execute("pairs").result[1] == ["", "", "input"]
+    assert image_text_loader.execute("pairs", "output").result == (
+        [str(out / "a.PNG"), str(out / "b.webp")], ["output", ""]
+    )
+    options = image_text_loader.define_schema().inputs[0].options
+    assert options.count("pairs") == 1
+    assert "pairs/20261225" in options
+    before = image_text_loader.fingerprint_inputs("pairs", "output")
+    (out / "b.txt").write_text("new", encoding="utf-8")
+    assert image_text_loader.fingerprint_inputs("pairs", "output") != before
+    assert image_text_loader.execute("pairs", "output").result[1] == ["output", "new"]
+
+
+@pytest.mark.parametrize("folder,source", [
+    ("pairs", "temp"), ("../input/pairs", "output"), ("", "output"), (".", "output"), ("/", "output"),
+])
+def test_image_text_rejects_invalid_folders(image_text_loader, folder, source):
+    with pytest.raises(ValueError):
+        image_text_loader.execute(folder, source)
+
+
+@pytest.mark.parametrize("name", ["linked", "pairs/b.png", "pairs/b.txt"])
+def test_image_text_rejects_output_symlink_escape(image_text_loader, tmp_path, name):
+    out = tmp_path / "output"
+    (out / "pairs" / "b.jpg").touch()
+    (out / name).symlink_to(tmp_path / "input" / ("pairs" if name == "linked" else "pairs/a.txt"))
+    with pytest.raises(ValueError):
+        image_text_loader.execute(name.split("/")[0], "output")
