@@ -739,12 +739,20 @@ class MiniMaxH3VideoVAE(nn.Module):
         y_idx, y_len, y_overlap = self.split_tiles(height)
         x_idx, x_len, x_overlap = self.split_tiles(width)
 
+        # MPS: conv3d on a strided tile view roughly doubles its transient buffers and the caching
+        # allocator holds on to them, so contiguous tiles plus a cache release per tile keep the
+        # driver footprint of a long reference clip flat.
+        release_per_tile = x.device.type == "mps"
         rows = []
         for i_pos, i_len in zip(y_idx, y_len):
             row = []
             for j_pos, j_len in zip(x_idx, x_len):
                 tile = x[..., i_pos:i_pos + i_len, j_pos:j_pos + j_len]
+                if release_per_tile:
+                    tile = tile.contiguous()
                 row.append(self._encode_moments(tile))
+                if release_per_tile:
+                    torch.mps.empty_cache()
             rows.append(row)
 
         latent_y_overlap = [o // self.vae_ratio for o in y_overlap]
