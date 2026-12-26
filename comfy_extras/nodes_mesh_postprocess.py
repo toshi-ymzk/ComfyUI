@@ -616,7 +616,11 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
         d = (nmin[node] - q).clamp_min(0) + (q - nmax[node]).clamp_min(0)
         return (d * d).sum(-1)
 
+    _it = 0
     while active.numel() > 0:
+        _it += 1
+        if _it % 256 == 0:
+            comfy.model_management.throw_exception_if_processing_interrupted()
         a = active
         qa = Q[a]
         node = stack[a, sp[a] - 1]
@@ -747,7 +751,11 @@ def _any_hit_rays_bvh(orig, dirs, tri, bvh, tmin=0.0, tmax=1e30, max_stack=64):
         tfar = torch.maximum(t1, t2).amin(-1)
         return (tfar >= tnear.clamp_min(tmin)) & (tnear <= tmx) & (tfar >= tmin)
 
+    _it = 0
     while active.numel() > 0:
+        _it += 1
+        if _it % 256 == 0:
+            comfy.model_management.throw_exception_if_processing_interrupted()
         a = active
         node = stack[a, sp[a] - 1]
         sp[a] = sp[a] - 1
@@ -812,7 +820,11 @@ def _closest_hit_rays_bvh(orig, dirs, tri, bvh, tmin=0.0, tmax=1e30, max_stack=6
     stack[:, 0] = 0
     active = torch.arange(N, device=dev)
 
+    _it = 0
     while active.numel() > 0:
+        _it += 1
+        if _it % 256 == 0:
+            comfy.model_management.throw_exception_if_processing_interrupted()
         a = active
         node = stack[a, sp[a] - 1]
         sp[a] = sp[a] - 1
@@ -864,6 +876,10 @@ def _bake_ambient_occlusion(high_v, high_f, low_v_np, low_f_np, low_uv_np, low_n
     None auto-sizes it to a slice of free VRAM — big chunks (fast) on large GPUs, small (safe)
     on small ones."""
     dev = comfy.model_management.get_torch_device()
+    if dev.type == "mps":
+        # MPS local patch: the BVH traversal loops below sync the GPU every iteration, which
+        # makes them far slower on Metal than on the CPU. Run the bake on CPU instead.
+        dev = torch.device("cpu")
     H = W = int(resolution)
     S = int(num_samples)
     if ray_chunk is None:
@@ -875,6 +891,7 @@ def _bake_ambient_occlusion(high_v, high_f, low_v_np, low_f_np, low_uv_np, low_n
     face_idx, bary_uv, mask = _rasterize_uv_barycentric(low_f_np, low_uv_np, resolution)
     if not mask.any():
         return np.ones((H, W, 3), dtype=np.float32)
+    face_idx, bary_uv, mask = face_idx.to(dev), bary_uv.to(dev), mask.to(dev)
     lf = torch.from_numpy(np.ascontiguousarray(low_f_np).astype(np.int64)).to(dev)
     lv = torch.from_numpy(np.ascontiguousarray(low_v_np, dtype=np.float32)).to(dev)
     low_n = low_n.to(dev).float()
@@ -903,6 +920,7 @@ def _bake_ambient_occlusion(high_v, high_f, low_v_np, low_f_np, low_uv_np, low_n
     tex_per_chunk = max(1, int(ray_chunk) // max(1, S))
     n_chunks = max(1, (K + tex_per_chunk - 1) // tex_per_chunk)
     for ci, s in enumerate(range(0, K, tex_per_chunk)):
+        comfy.model_management.throw_exception_if_processing_interrupted()
         e = min(s + tex_per_chunk, K)
         kk = e - s
         o, n, t, b = origins[s:e], Nl[s:e], T[s:e], B[s:e]
@@ -1179,6 +1197,9 @@ def _bake_normal_map(high_v, high_f, high_n, low_v_np, low_f_np, low_uv_np, low_
     ignore_backfaces skips surfaces facing away (crevices/enclosures); misses fall back to
     closest-point. Returns [H,W,3] in [0,1]."""
     dev = comfy.model_management.get_torch_device()
+    if dev.type == "mps":
+        # MPS local patch: BVH traversal loops sync the GPU per iteration; CPU is much faster here.
+        dev = torch.device("cpu")
     H = W = int(resolution)
     flat = np.array([0.5, 0.5, 1.0], dtype=np.float32)
 
@@ -1186,6 +1207,7 @@ def _bake_normal_map(high_v, high_f, high_n, low_v_np, low_f_np, low_uv_np, low_
     face_idx, bary_uv, mask = _rasterize_uv_barycentric(low_f_np, low_uv_np, resolution)
     if not mask.any():
         return np.tile(flat, (H, W, 1))
+    face_idx, bary_uv, mask = face_idx.to(dev), bary_uv.to(dev), mask.to(dev)
     lf = torch.from_numpy(np.ascontiguousarray(low_f_np).astype(np.int64)).to(dev)
     lv = torch.from_numpy(np.ascontiguousarray(low_v_np, dtype=np.float32)).to(dev)
     low_n = low_n.to(dev).float()
